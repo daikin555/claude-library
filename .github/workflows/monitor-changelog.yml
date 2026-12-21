@@ -102,6 +102,20 @@ jobs:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           claude_args: "--allowedTools Edit,Write,\"Bash(git commit:*)\",\"Bash(git add:*)\",Read,Glob,WebSearch,WebFetch"
 
+      # 生成記事が VitePress でビルドできることを push 前に確かめる。
+      # 記事は PR を通らず main に直接 push されるため、ここで止めないと
+      # 「Deploy to GitHub Pages」が壊れたまま失敗し続ける（2026-07〜12 の障害）。
+      # 失敗時は last-known-changelog も更新・push しないので、翌日の実行で再生成される。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Verify docs build before push
+        run: |
+          npm ci
+          npm run docs:build
+
       - name: Update last-known changelog
         run: |
           cp data/current-changelog.md data/last-known-changelog.md
