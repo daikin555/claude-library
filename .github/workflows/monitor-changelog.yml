@@ -41,6 +41,8 @@ jobs:
     needs: check-changelog
     if: needs.check-changelog.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
+    outputs:
+      commit_count: ${{ steps.bundle.outputs.count }}
     steps:
       - uses: actions/checkout@v4
 
@@ -108,13 +110,66 @@ jobs:
           git add data/last-known-changelog.md
           git diff --cached --quiet || git commit -m "Update last-known changelog"
 
-      - name: Push changes
+      # 生成コミットを bundle にして後続ジョブへ渡す。
+      # このジョブでは生成物をビルド（＝コード実行）しない。
+      - name: Bundle generated commits
+        id: bundle
         run: |
-          git remote set-url origin "https://x-access-token:${PAT_TOKEN}@github.com/${{ github.repository }}.git"
-          git push
-        env:
-          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
+          count=$(git rev-list --count origin/main..HEAD)
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          if [ "$count" -gt 0 ]; then
+            git bundle create guide.bundle origin/main..HEAD
+          fi
 
+      - name: Upload bundle
+        if: steps.bundle.outputs.count != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: guide-bundle
+          path: guide.bundle
+
+  # 生成記事が VitePress でビルドできることを push 前に確かめる。
+  # 記事は PR を通らず main に直接 push されるため、ここで止めないと
+  # 「Deploy to GitHub Pages」が壊れたまま失敗し続ける（2026-07〜12 の障害）。
+  # LLM の生成物をビルド（＝コード実行）するので、書き込み権限・secrets を持たない
+  # 別ジョブで行う。失敗時は publish（push）しないので、翌日の実行で再生成される。
+  verify-build:
+    needs: generate-guide
+    if: needs.generate-guide.outputs.commit_count != '0'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      coverage_failed: ${{ steps.coverage.outputs.coverage_failed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: guide-bundle
+
+      - name: Check out generated commits
+        run: |
+          git fetch ./guide.bundle HEAD:refs/heads/generated-guide
+          git checkout generated-guide
+          rm guide.bundle
+
+      # 生成物を実行するジョブなので、他ワークフローと共有する npm キャッシュは使わない
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Verify docs build
+        run: |
+          npm ci
+          npm run docs:build
+
+      # coverage チェックも生成物のスクリプトを実行するので、secrets のないこのジョブで行い、
+      # テキストのレポートだけを publish に渡す
       - name: Check coverage
         id: coverage
         continue-on-error: true
@@ -126,8 +181,66 @@ jobs:
             echo "coverage_failed=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Create issue for missing articles
+      - name: Upload coverage report
         if: steps.coverage.outputs.coverage_failed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage-report.txt
+
+  publish:
+    needs: [generate-guide, verify-build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: guide-bundle
+
+      - name: Check out generated commits
+        run: |
+          git fetch ./guide.bundle HEAD:refs/heads/generated-guide
+          git checkout generated-guide
+          rm guide.bundle
+
+      # 生成コミットが記事と changelog スナップショット以外を変えていないことを確かめる。
+      # このジョブでは生成物側のスクリプトを一切実行しない。
+      - name: Restrict changed paths
+        run: |
+          bad=$(git diff --name-only origin/main...HEAD \
+            | grep -Ev '^(docs/updates/[^/]+\.md|data/(last-known-changelog|current-changelog|new-entries)\.md)$' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::Generated commits touch unexpected paths:"
+            echo "$bad"
+            exit 1
+          fi
+
+      # PAT は .git/config に書かず、push の1コマンドだけに渡す
+      - name: Push changes
+        run: |
+          auth=$(printf 'x-access-token:%s' "$PAT_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            push "https://github.com/${{ github.repository }}.git" HEAD:main
+        env:
+          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
+
+      - name: Download coverage report
+        if: needs.verify-build.outputs.coverage_failed == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage-report
+
+      - name: Create issue for missing articles
+        if: needs.verify-build.outputs.coverage_failed == 'true'
         uses: actions/github-script@v7
         with:
           script: |
