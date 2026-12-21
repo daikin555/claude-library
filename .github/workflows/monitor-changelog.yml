@@ -41,6 +41,8 @@ jobs:
     needs: check-changelog
     if: needs.check-changelog.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
+    outputs:
+      commit_count: ${{ steps.bundle.outputs.count }}
     steps:
       - uses: actions/checkout@v4
 
@@ -102,30 +104,95 @@ jobs:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           claude_args: "--allowedTools Edit,Write,\"Bash(git commit:*)\",\"Bash(git add:*)\",Read,Glob,WebSearch,WebFetch"
 
-      # 生成記事が VitePress でビルドできることを push 前に確かめる。
-      # 記事は PR を通らず main に直接 push されるため、ここで止めないと
-      # 「Deploy to GitHub Pages」が壊れたまま失敗し続ける（2026-07〜12 の障害）。
-      # 失敗時は last-known-changelog も更新・push しないので、翌日の実行で再生成される。
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-
-      - name: Verify docs build before push
-        run: |
-          npm ci
-          npm run docs:build
-
       - name: Update last-known changelog
         run: |
           cp data/current-changelog.md data/last-known-changelog.md
           git add data/last-known-changelog.md
           git diff --cached --quiet || git commit -m "Update last-known changelog"
 
+      # 生成コミットを bundle にして後続ジョブへ渡す。
+      # このジョブでは生成物をビルド（＝コード実行）しない。
+      - name: Bundle generated commits
+        id: bundle
+        run: |
+          count=$(git rev-list --count origin/main..HEAD)
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          if [ "$count" -gt 0 ]; then
+            git bundle create guide.bundle origin/main..HEAD
+          fi
+
+      - name: Upload bundle
+        if: steps.bundle.outputs.count != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: guide-bundle
+          path: guide.bundle
+
+  # 生成記事が VitePress でビルドできることを push 前に確かめる。
+  # 記事は PR を通らず main に直接 push されるため、ここで止めないと
+  # 「Deploy to GitHub Pages」が壊れたまま失敗し続ける（2026-07〜12 の障害）。
+  # LLM の生成物をビルド（＝コード実行）するので、書き込み権限・secrets を持たない
+  # 別ジョブで行う。失敗時は publish（push）しないので、翌日の実行で再生成される。
+  verify-build:
+    needs: generate-guide
+    if: needs.generate-guide.outputs.commit_count != '0'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: guide-bundle
+
+      - name: Check out generated commits
+        run: |
+          git fetch ./guide.bundle HEAD:refs/heads/generated-guide
+          git checkout generated-guide
+          rm guide.bundle
+
+      # 生成物を実行するジョブなので、他ワークフローと共有する npm キャッシュは使わない
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Verify docs build
+        run: |
+          npm ci
+          npm run docs:build
+
+  publish:
+    needs: [generate-guide, verify-build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: guide-bundle
+
+      - name: Check out generated commits
+        run: |
+          git fetch ./guide.bundle HEAD:refs/heads/generated-guide
+          git checkout generated-guide
+          rm guide.bundle
+
       - name: Push changes
         run: |
           git remote set-url origin "https://x-access-token:${PAT_TOKEN}@github.com/${{ github.repository }}.git"
-          git push
+          git push origin HEAD:main
         env:
           PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
 
